@@ -10,18 +10,21 @@
 #include <signal.h>
 #include <filesystem>
 #include <cstring>
+#include <cerrno>
 #include "../common/SharedDefs.hpp"
 #include "../KeyManager.hpp"
 
 SharedHeader* g_header = nullptr;
+Fragment* g_fragments = nullptr;
 uint8_t* g_originals = nullptr;
 char* g_encrypteds = nullptr;
 sem_t* g_mutex = nullptr;
 int g_shm_fd = -1;
+std::string g_shm_name, g_sem_name;
 
 void cleanup() {
     if (g_header) {
-        munmap(g_header, 0); // размер не важен для munmap
+        munmap(g_header, 0);
         g_header = nullptr;
     }
     if (g_shm_fd != -1) {
@@ -32,8 +35,9 @@ void cleanup() {
         sem_close(g_mutex);
         g_mutex = nullptr;
     }
-    shm_unlink(SHM_NAME);
-    sem_unlink(SEM_NAME);
+    // Удаляем ресурсы ТОЛЬКО при корректном завершении
+    shm_unlink(g_shm_name.c_str());
+    sem_unlink(g_sem_name.c_str());
 }
 
 void signalHandler(int sig) {
@@ -64,32 +68,31 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    g_shm_name = makeShmName(inputPath);
+    g_sem_name = makeSemName(inputPath);
+
     signal(SIGINT, signalHandler);
     signal(SIGTERM, signalHandler);
 
-    // Очистка старых ресурсов
-    shm_unlink(SHM_NAME);
-    sem_unlink(SEM_NAME);
-    usleep(100000); // дать ОС время
+    // ⚠️ НЕ удаляем старые ресурсы — проверяем через O_EXCL
 
-    // Чтение файла
+    // Чтение
     std::ifstream ifs(inputPath, std::ios::binary);
     std::vector<uint8_t> rawData((std::istreambuf_iterator<char>(ifs)),
                                   std::istreambuf_iterator<char>());
     ifs.close();
 
-    // Разбиение
     auto fragments = splitIntoFragments(rawData);
     size_t n = fragments.size();
 
-    // Вычисление полного размера разделяемой памяти
+    // Размер памяти
     size_t headerSize = sizeof(SharedHeader) + n * sizeof(Fragment);
     size_t originalsSize = n * FRAGMENT_MAX_BYTES;
     size_t encryptedsSize = n * (FRAGMENT_MAX_ENCRYPTED + 1);
     size_t totalSize = headerSize + originalsSize + encryptedsSize;
 
     // Создание разделяемой памяти
-    g_shm_fd = shm_open(SHM_NAME, O_CREAT | O_RDWR, 0666);
+    g_shm_fd = shm_open(g_shm_name.c_str(), O_CREAT | O_RDWR, 0666);
     if (g_shm_fd == -1) { perror("[Manager] shm_open"); return 1; }
     if (ftruncate(g_shm_fd, totalSize) == -1) { perror("[Manager] ftruncate"); cleanup(); return 1; }
 
@@ -97,29 +100,56 @@ int main(int argc, char* argv[]) {
     if (mem == MAP_FAILED) { perror("[Manager] mmap"); cleanup(); return 1; }
 
     g_header = static_cast<SharedHeader*>(mem);
-    Fragment* fragments_hdr = reinterpret_cast<Fragment*>(g_header + 1);
-    g_originals = reinterpret_cast<uint8_t*>(fragments_hdr + n);
+    g_fragments = reinterpret_cast<Fragment*>(g_header + 1);
+    g_originals = reinterpret_cast<uint8_t*>(g_fragments + n);
     g_encrypteds = reinterpret_cast<char*>(g_originals + originalsSize);
 
-    // Заполнение
+    // Инициализация
+    g_header->manager_active = true;
     g_header->total_fragments = n;
     g_header->finished = false;
 
-    for (size_t i = 0; i < n; ++i) {
-        fragments_hdr[i].processed = false;
-        fragments_hdr[i].completed = false;
-        fragments_hdr[i].worker_pid = 0;
-        fragments_hdr[i].size = fragments[i].size();
-        std::memcpy(g_originals + i * FRAGMENT_MAX_BYTES, fragments[i].data(), fragments[i].size());
-        g_encrypteds[i * (FRAGMENT_MAX_ENCRYPTED + 1)] = '\0';
+    bool isEncrypt = (inputPath.substr(inputPath.find_last_of('.')) == ".txt");
+    std::string basePath = inputPath.substr(0, inputPath.find_last_of('.'));
+
+    if (isEncrypt) {
+        for (size_t i = 0; i < n; ++i) {
+            size_t sz = fragments[i].size();
+            std::memcpy(g_originals + i * FRAGMENT_MAX_BYTES, fragments[i].data(), sz);
+            g_fragments[i].size = sz;
+        }
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            size_t sz = fragments[i].size();
+            std::memcpy(g_encrypteds + i * (FRAGMENT_MAX_ENCRYPTED + 1), fragments[i].data(), sz);
+            g_encrypteds[i * (FRAGMENT_MAX_ENCRYPTED + 1) + sz] = '\0';
+            g_fragments[i].size = 0;
+        }
     }
 
-    // Создание семафора
-    g_mutex = sem_open(SEM_NAME, O_CREAT, 0666, 1);
-    if (g_mutex == SEM_FAILED) { perror("[Manager] sem_open"); cleanup(); return 1; }
+    for (size_t i = 0; i < n; ++i) {
+        g_fragments[i].processed = false;
+        g_fragments[i].completed = false;
+        g_fragments[i].worker_pid = 0;
+    }
+
+    // 🔒 Создаём семафор ТОЛЬКО если его нет (O_EXCL)
+    g_mutex = sem_open(g_sem_name.c_str(), O_CREAT | O_EXCL, 0666, 1);
+    if (g_mutex == SEM_FAILED) {
+        if (errno == EEXIST) {
+            std::cerr << "[Manager] ОШИБКА: другой менеджер уже работает с этим файлом.\n";
+            std::cerr << "        Убедитесь, что предыдущий запуск завершился корректно.\n";
+            std::cerr << "        Для принудительной очистки выполните:\n";
+            std::cerr << "          sudo rm /dev/shm" << g_shm_name << "\n";
+            std::cerr << "          sudo rm /dev/shm/sem." << g_sem_name.substr(1) << "\n";
+        } else {
+            perror("[Manager] sem_open");
+        }
+        // Не вызываем cleanup() — ресурсы не наши
+        return 1;
+    }
 
     // Ключ
-    std::string basePath = inputPath.substr(0, inputPath.find_last_of('.'));
     KeyManager::Key key;
     if (!KeyManager::loadOrCreateKeys(basePath, key)) {
         std::cerr << "[Manager] Не удалось загрузить/создать ключ\n";
@@ -128,19 +158,19 @@ int main(int argc, char* argv[]) {
     }
 
     // Вывод исходника
-    if (inputPath.substr(inputPath.find_last_of('.')) == ".txt") {
+    if (isEncrypt) {
         std::string text(reinterpret_cast<const char*>(rawData.data()), rawData.size());
-        std::cout << "[Manager] === Исходный текст ===\n" << text << "\n=======================\n\n";
+        std::cout << "[Manager] === Исходный текст ===\n" << text << "\n==========================\n\n";
     }
 
     std::cout << "[Manager] Готов к работе. Запускайте worker'ов.\n";
     std::cout << "[Manager] Команда: ./cipher_worker " << inputPath << " &\n";
 
-    // Ожидание завершения
+    // Ожидание
     while (true) {
         bool allDone = true;
         for (size_t i = 0; i < n; ++i) {
-            if (!fragments_hdr[i].completed) {
+            if (!g_fragments[i].completed) {
                 allDone = false;
                 break;
             }
@@ -150,27 +180,21 @@ int main(int argc, char* argv[]) {
     }
 
     // Вывод результата
-    std::string outputPath = (inputPath.substr(inputPath.find_last_of('.')) == ".txt")
-        ? basePath + ".encrypted"
-        : basePath + ".decrypted";
-
+    std::string outputPath = isEncrypt ? basePath + ".encrypted" : basePath + ".decrypted";
     std::ofstream ofs(outputPath, std::ios::binary);
     std::cout << "\n[Manager] === Итоговый текст ===\n";
-    if (inputPath.substr(inputPath.find_last_of('.')) == ".txt") {
+    if (isEncrypt) {
         for (size_t i = 0; i < n; ++i) {
-            char* enc = g_encrypteds + i * (FRAGMENT_MAX_ENCRYPTED + 1);
-            std::cout << enc;
-            ofs << enc;
+            std::cout << (g_encrypteds + i * (FRAGMENT_MAX_ENCRYPTED + 1));
+            ofs << (g_encrypteds + i * (FRAGMENT_MAX_ENCRYPTED + 1));
         }
     } else {
         for (size_t i = 0; i < n; ++i) {
-            uint8_t* orig = g_originals + i * FRAGMENT_MAX_BYTES;
-            size_t sz = fragments_hdr[i].size;
-            std::cout.write(reinterpret_cast<const char*>(orig), sz);
-            ofs.write(reinterpret_cast<const char*>(orig), sz);
+            std::cout.write(reinterpret_cast<const char*>(g_originals + i * FRAGMENT_MAX_BYTES), g_fragments[i].size);
+            ofs.write(reinterpret_cast<const char*>(g_originals + i * FRAGMENT_MAX_BYTES), g_fragments[i].size);
         }
     }
-    std::cout << "\n===========================\n";
+    std::cout << "\n==========================\n";
 
     cleanup();
     return 0;

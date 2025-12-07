@@ -21,6 +21,7 @@ char* g_encrypteds = nullptr;
 sem_t* g_mutex = nullptr;
 int g_shm_fd = -1;
 std::string g_inputPath;
+std::string g_shm_name, g_sem_name;
 
 void cleanup() {
     if (g_header) {
@@ -49,12 +50,15 @@ int main(int argc, char* argv[]) {
     }
 
     g_inputPath = argv[1];
+    g_shm_name = makeShmName(g_inputPath);
+    g_sem_name = makeSemName(g_inputPath);
+
     signal(SIGINT, signalHandler);
     signal(SIGTERM, signalHandler);
 
-    // Подключение к разделяемой памяти (с ожиданием)
+    // Подключение с ожиданием
     for (int attempt = 0; attempt < 20; ++attempt) {
-        g_shm_fd = shm_open(SHM_NAME, O_RDWR, 0);
+        g_shm_fd = shm_open(g_shm_name.c_str(), O_RDWR, 0);
         if (g_shm_fd != -1) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
@@ -83,15 +87,14 @@ int main(int argc, char* argv[]) {
     g_originals = reinterpret_cast<uint8_t*>(g_fragments + n);
     g_encrypteds = reinterpret_cast<char*>(g_originals + n * FRAGMENT_MAX_BYTES);
 
-    // Подключение к семафору
-    g_mutex = sem_open(SEM_NAME, 0);
+    g_mutex = sem_open(g_sem_name.c_str(), 0);
     if (g_mutex == SEM_FAILED) {
         perror("[Worker] sem_open");
         cleanup();
         return 1;
     }
 
-    // Загрузка ключа
+    // Ключ
     std::string basePath = g_inputPath.substr(0, g_inputPath.find_last_of('.'));
     KeyManager::Key key;
     if (!KeyManager::loadProtectedKey(basePath + ".key.enc", key)) {
@@ -100,11 +103,8 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Режим по расширению
     bool isEncrypt = (g_inputPath.substr(g_inputPath.find_last_of('.')) == ".txt");
-
-    std::cout << "[Worker PID " << getpid() << "] Подключился. Режим: "
-              << (isEncrypt ? "шифрование" : "расшифровка") << "\n";
+    std::cout << "[Worker PID " << getpid() << "] Подключился. Режим: " << (isEncrypt ? "шифрование" : "расшифровка") << "\n";
 
     // Основной цикл
     while (true) {
@@ -131,14 +131,13 @@ int main(int argc, char* argv[]) {
             strncpy(dst, enc.c_str(), FRAGMENT_MAX_ENCRYPTED);
             dst[FRAGMENT_MAX_ENCRYPTED] = '\0';
         } else {
-            char* enc = g_encrypteds + task * (FRAGMENT_MAX_ENCRYPTED + 1);
-            std::string token(enc);
+            char* src = g_encrypteds + task * (FRAGMENT_MAX_ENCRYPTED + 1);
+            std::string token(src);
             auto dec = CipherCore::decrypt(token, key);
             uint8_t* dst = g_originals + task * FRAGMENT_MAX_BYTES;
             std::memcpy(dst, dec.data(), dec.size());
             g_fragments[task].size = dec.size();
         }
-
         g_fragments[task].completed = true;
         std::cout << "[Worker PID " << getpid() << "] Обработал фрагмент [" << task << "]\n";
     }
