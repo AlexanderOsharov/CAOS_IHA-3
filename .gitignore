@@ -1,0 +1,27 @@
+# Build directories
+build/
+cmake-build-*/
+
+# Binaries
+cipher_manager
+cipher_worker
+
+# Temporary files
+*.tmp
+*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Encrypted/decrypted test files (на далекое будущее)
+#*.encrypted
+#*.decrypted
+#*.key.enc
+#.key.json
